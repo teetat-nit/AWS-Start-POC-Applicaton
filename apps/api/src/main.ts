@@ -1,7 +1,9 @@
+import './tracing'; // first: OpenTelemetry must load before http/express/AWS SDK
 import 'reflect-metadata';
 import { ConsoleLogger, Logger, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
+import { JsonLogger } from '@happy-path/platform';
 import cookieParser from 'cookie-parser';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
@@ -10,8 +12,8 @@ import { serveSpa } from './web-hosting';
 
 async function bootstrap(): Promise<void> {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
-    // JSON logs in AWS (CloudWatch Logs Insights friendly), pretty logs locally.
-    logger: new ConsoleLogger({ json: process.env.NODE_ENV === 'production' }),
+    // JSON logs with trace IDs in AWS (CloudWatch <-> X-Ray), readable logs locally.
+    logger: process.env.NODE_ENV === 'production' ? new JsonLogger('identity') : new ConsoleLogger(),
   });
   const config = app.get<AppConfig>(APP_CONFIG);
 
@@ -27,16 +29,14 @@ async function bootstrap(): Promise<void> {
   );
   app.use(cookieParser());
   app.setGlobalPrefix('api');
-  app.useGlobalPipes(
-    new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }),
-  );
+  app.useGlobalPipes(new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true, transform: true }));
   // The SPA is served from the same origin (Vite proxy / CloudFront), so CORS is only for that origin.
   app.enableCors({ origin: config.publicUrl, credentials: true });
   if (config.webDir) serveSpa(app, config.webDir);
   app.enableShutdownHooks();
 
   await app.listen(config.port, '0.0.0.0');
-  new Logger('Bootstrap').log(`API listening on port ${config.port}`);
+  new Logger('Bootstrap').log(`Identity service listening on port ${config.port}`);
 }
 
 void bootstrap();

@@ -1,33 +1,38 @@
-import { Module } from '@nestjs/common';
-import { JwtModule } from '@nestjs/jwt';
+import { Logger, Module } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
 import { PassportModule } from '@nestjs/passport';
+import { AccessTokenGuard, JwtTokenVerifier, TokenVerifier } from '@happy-path/platform';
 import { APP_CONFIG, type AppConfig } from '../config/app-config';
-import { UsersModule } from '../users/users.module';
+import { IamModule } from '../iam/iam.module';
 import { AuthController } from './auth.controller';
 import { AuthService } from './auth.service';
 import { GoogleStrategy } from './google.strategy';
-import { GoogleAuthGuard, JwtAuthGuard } from './guards';
-import { JwtStrategy } from './jwt.strategy';
+import { GoogleAuthGuard } from './guards';
+import { KmsTokenSigner, LocalTokenSigner, TokenSigner } from './token-signer';
 
 @Module({
-  imports: [
-    UsersModule,
-    PassportModule.register({ session: false }),
-    JwtModule.registerAsync({
-      inject: [APP_CONFIG],
-      useFactory: (config: AppConfig) => ({
-        secret: config.jwt.secret,
-        signOptions: { algorithm: 'HS256', expiresIn: config.jwt.expiresInSeconds },
-        verifyOptions: { algorithms: ['HS256'] },
-      }),
-    }),
-  ],
+  imports: [IamModule, PassportModule.register({ session: false })],
   controllers: [AuthController],
   providers: [
     AuthService,
-    JwtStrategy,
-    JwtAuthGuard,
     GoogleAuthGuard,
+    {
+      provide: TokenSigner,
+      inject: [APP_CONFIG],
+      useFactory: (config: AppConfig): TokenSigner => {
+        if (config.auth.kmsKeyId) return new KmsTokenSigner(config.auth.kmsKeyId, config.db.region);
+        new Logger('AuthModule').warn('Signing tokens with an ephemeral local key (development only)');
+        return new LocalTokenSigner();
+      },
+    },
+    {
+      // This service verifies its own tokens with the signer's public key, like every other service.
+      provide: TokenVerifier,
+      inject: [TokenSigner],
+      useFactory: (signer: TokenSigner) => JwtTokenVerifier.fromPublicKeyPem(() => signer.publicKeyPem()),
+    },
+    // Deny by default: every route needs a valid token unless marked @Public().
+    { provide: APP_GUARD, useClass: AccessTokenGuard },
     {
       // Registering a PassportStrategy instance is what makes it available to passport,
       // so only create it when Google credentials are configured.
@@ -37,6 +42,5 @@ import { JwtStrategy } from './jwt.strategy';
         config.google.enabled ? new GoogleStrategy(config, auth) : null,
     },
   ],
-  exports: [JwtAuthGuard],
 })
 export class AuthModule {}

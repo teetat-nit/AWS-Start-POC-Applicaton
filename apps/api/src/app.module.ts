@@ -1,17 +1,20 @@
 import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
 import { APP_FILTER, APP_GUARD } from '@nestjs/core';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { DomainExceptionFilter, RequestLoggingMiddleware } from '@happy-path/platform';
 import { AuthModule } from './auth/auth.module';
-import { DomainExceptionFilter } from './common/domain-exception.filter';
-import { RequestContextMiddleware } from './common/request-context.middleware';
 import { AppConfigModule } from './config/app-config.module';
 import { HealthController } from './health/health.controller';
+import { IamModule } from './iam/iam.module';
+import { IdentityStoreModule } from './storage/identity-store.module';
 
 @Module({
   imports: [
     AppConfigModule,
-    // Default: 100 requests / minute / client IP. Per-instance memory store (fine for a POC).
+    IdentityStoreModule,
+    // Default: 100 requests / minute / client IP, per task (in memory). See README "Production hardening".
     ThrottlerModule.forRoot([{ ttl: 60_000, limit: 100 }]),
+    IamModule,
     AuthModule,
   ],
   controllers: [HealthController],
@@ -22,6 +25,6 @@ import { HealthController } from './health/health.controller';
 })
 export class AppModule implements NestModule {
   configure(consumer: MiddlewareConsumer): void {
-    consumer.apply(RequestContextMiddleware).forRoutes('*path');
+    consumer.apply(RequestLoggingMiddleware).forRoutes('*path');
   }
 }

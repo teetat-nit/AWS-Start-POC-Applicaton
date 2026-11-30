@@ -1,7 +1,7 @@
 import { PassportStrategy } from '@nestjs/passport';
 import { Strategy, type Profile } from 'passport-google-oauth20';
 import type { AppConfig } from '../config/app-config';
-import type { PublicUser } from '../users/user.entity';
+import type { User } from '../users/user.entity';
 import { AuthService } from './auth.service';
 import { CookieStateStore } from './oauth-state.store';
 
@@ -23,7 +23,7 @@ export class GoogleStrategy extends PassportStrategy(Strategy, 'google') {
     });
   }
 
-  async validate(_accessToken: string, _refreshToken: string, profile: Profile): Promise<PublicUser> {
+  async validate(_accessToken: string, _refreshToken: string, profile: Profile): Promise<User> {
     const json = profile._json as { email?: string; email_verified?: boolean | string };
     const email = json.email ?? profile.emails?.[0]?.value ?? '';
     return this.auth.loginWithGoogle({

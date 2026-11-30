@@ -31,6 +31,7 @@ new PocStack(app, `${projectName}-${envName}`, {
   albCertificateArn: ctx('albCertificateArn'),
   apiOriginDomain: ctx('apiOriginDomain'),
   hosting: hostingFromContext(ctx('hosting')),
+  bootstrapAdminEmails: ctx('bootstrapAdminEmails'),
 });
 
 function hostingFromContext(value: string | undefined): Hosting {
