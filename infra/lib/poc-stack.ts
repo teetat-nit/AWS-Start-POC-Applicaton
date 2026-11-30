@@ -4,7 +4,7 @@ import {
   Stack,
   type StackProps,
   CfnOutput,
-  Annotations, 
+  Annotations,
   aws_certificatemanager as acm,
   aws_cloudfront as cloudfront,
   aws_cloudfront_origins as origins,
@@ -13,11 +13,15 @@ import {
   aws_ecr_assets as ecrAssets,
   aws_ecs as ecs,
   aws_elasticloadbalancingv2 as elbv2,
+  aws_events as events,
+  aws_iam as iam,
   aws_kms as kms,
   aws_logs as logs,
+  aws_pipes as pipes,
   aws_s3 as s3,
   aws_s3_deployment as s3deploy,
   aws_secretsmanager as secretsmanager,
+  aws_sqs as sqs,
   IgnoreMode,
   Validations,
 } from 'aws-cdk-lib';
@@ -39,41 +43,61 @@ export interface PocStackProps extends StackProps {
   apiOriginDomain?: string;
   /**
    * "cloudfront" (default): CloudFront + S3 for the SPA; the ALB only serves requests that came through CloudFront.
-   * "alb": TEMPORARY, dev only. No CloudFront or S3: the API container also serves the SPA and the ALB is the
+   * "alb": TEMPORARY, dev only. No CloudFront or S3: the identity container also serves the SPA and the ALB is the
    * public endpoint over plain HTTP. For accounts that cannot create CloudFront resources yet.
    */
   hosting?: Hosting;
+  /** Comma-separated emails that get the admin role when they first sign in (first-time setup). */
+  bootstrapAdminEmails?: string;
 }
 
 const REPO_ROOT = path.join(__dirname, '..', '..');
 const WEB_DIST = path.join(REPO_ROOT, 'apps', 'web', 'dist');
 const WEB_DIR_IN_IMAGE = '/repo/apps/web/dist'; // built by the web-build stage of apps/api/Dockerfile
-const API_PORT = 3000;
 const ORIGIN_HEADER = 'X-Origin-Verify';
+/** Pinned ADOT collector (OpenTelemetry for AWS). Bump deliberately: public.ecr.aws/aws-observability/aws-otel-collector */
+const ADOT_IMAGE = 'public.ecr.aws/aws-observability/aws-otel-collector:v0.51.0';
+const EVENT_SOURCE = 'happy-path.sales';
+
+interface ServiceSpec {
+  id: 'Identity' | 'Sales';
+  serviceName: string;
+  dockerfile: string;
+  port: number;
+  healthPath: string;
+  environment: Record<string, string>;
+  secrets?: Record<string, ecs.Secret>;
+}
 
 /**
  * One stack per environment:
- *   Browser -> CloudFront ─┬─ /*      -> S3 (React SPA, private, OAC)
- *                          └─ /api/*  -> ALB -> ECS Fargate (NestJS) -> DynamoDB
- * Same origin for SPA and API, so the session cookie is first-party and no CORS is needed.
+ *   Browser -> CloudFront ─┬─ /*            -> S3 (React SPA, private, OAC)
+ *                          └─ /api/*        -> ALB ─┬─ /api/sales/* -> Sales service    -> Orders table ─► stream ─► Pipe ─► EventBridge
+ *                                                   └─ /api/*       -> Identity service -> Identity table, KMS (token signing)
+ * Each Fargate task runs an ADOT collector sidecar: traces -> X-Ray, metrics -> CloudWatch (EMF).
+ * Same origin for SPA and APIs, so session cookies are first-party and no CORS is needed.
  *
- * hosting=alb (dev only):  Browser -> ALB (HTTP) -> ECS Fargate (NestJS serves /api/* and the SPA) -> DynamoDB
+ * hosting=alb (dev only): Browser -> ALB (HTTP) -> same two services; the identity service also serves the SPA.
  */
 export class PocStack extends Stack {
+  private readonly removalPolicy: RemovalPolicy;
+  private readonly isProd: boolean;
+
   constructor(scope: Construct, id: string, props: PocStackProps) {
     super(scope, id, props);
-    const isProd = props.envName === 'prod';
-    const removalPolicy = isProd ? RemovalPolicy.RETAIN : RemovalPolicy.DESTROY;
+    this.isProd = props.envName === 'prod';
+    this.removalPolicy = this.isProd ? RemovalPolicy.RETAIN : RemovalPolicy.DESTROY;
     const viaAlb = props.hosting === 'alb';
     if (viaAlb && props.envName !== 'dev') {
       throw new Error('hosting=alb (no CloudFront, plain HTTP) is only allowed for env=dev');
     }
     const useTlsToOrigin = !viaAlb && Boolean(props.albCertificateArn && props.apiOriginDomain);
+    const prefix = `${props.projectName}-${props.envName}`;
 
     // ---------- Network ----------
     const vpc = new ec2.Vpc(this, 'Vpc', {
       maxAzs: 2,
-      natGateways: isProd ? 2 : 1,
+      natGateways: this.isProd ? 2 : 1,
       subnetConfiguration: [
         { name: 'public', subnetType: ec2.SubnetType.PUBLIC, cidrMask: 24 },
         { name: 'app', subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS, cidrMask: 22 },
@@ -81,25 +105,27 @@ export class PocStack extends Stack {
       gatewayEndpoints: { DynamoDb: { service: ec2.GatewayVpcEndpointAwsService.DYNAMODB } },
     });
     vpc.addFlowLog('FlowLog', {
-      destination: ec2.FlowLogDestination.toCloudWatchLogs(
-        new logs.LogGroup(this, 'FlowLogs', { retention: logs.RetentionDays.ONE_MONTH, removalPolicy }),
-      ),
+      destination: ec2.FlowLogDestination.toCloudWatchLogs(this.logGroup('FlowLogs')),
     });
 
-    // ---------- Data ----------
-    const usersTable = new dynamodb.TableV2(this, 'UsersTable', {
-      partitionKey: { name: 'pk', type: dynamodb.AttributeType.STRING },
-      billing: dynamodb.Billing.onDemand(),
-      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
-      deletionProtection: isProd,
-      removalPolicy,
+    // ---------- Data (one table per service: services never share storage) ----------
+    const identityTable = this.table('IdentityTable', 1);
+    const ordersTable = this.table('OrdersTable', 3, dynamodb.StreamViewType.NEW_IMAGE);
+
+    // ---------- Token signing (asymmetric KMS key: the private key never leaves KMS) ----------
+    const signingKey = new kms.Key(this, 'TokenSigningKey', {
+      description: `${prefix}: signs access tokens (ES256). Services verify with the public key only.`,
+      keySpec: kms.KeySpec.ECC_NIST_P256,
+      keyUsage: kms.KeyUsage.SIGN_VERIFY,
+      alias: `alias/${prefix}-token-signing`,
+      removalPolicy: this.removalPolicy,
+      pendingWindow: Duration.days(7),
     });
+
+    // ---------- Events: transactional outbox -> EventBridge ----------
+    const bus = this.eventPipeline(prefix, ordersTable);
 
     // ---------- Secrets ----------
-    const jwtSecret = new secretsmanager.Secret(this, 'JwtSecret', {
-      description: 'Signing key for API session JWTs',
-      generateSecretString: { passwordLength: 64, excludePunctuation: true },
-    });
     // Shared secret CloudFront sends to the ALB so the ALB only serves traffic that came through CloudFront.
     // Resolved by CloudFormation at deploy time ({{resolve:secretsmanager:...}}); the value is never in the template.
     const originVerifyValue = viaAlb
@@ -108,17 +134,12 @@ export class PocStack extends Stack {
           description: 'Header value CloudFront adds to /api/* requests; ALB rejects requests without it',
           generateSecretString: { passwordLength: 48, excludePunctuation: true },
         }).secretValue.unsafeUnwrap();
-
     const googleSecret = props.googleSecretName
       ? secretsmanager.Secret.fromSecretNameV2(this, 'GoogleOAuthSecret', props.googleSecretName)
       : undefined;
 
     // ---------- Load balancer ----------
-    const alb = new elbv2.ApplicationLoadBalancer(this, 'Alb', {
-      vpc,
-      internetFacing: true,
-      dropInvalidHeaderFields: true,
-    });
+    const alb = new elbv2.ApplicationLoadBalancer(this, 'Alb', { vpc, internetFacing: true, dropInvalidHeaderFields: true });
     const forbidden = elbv2.ListenerAction.fixedResponse(403, { contentType: 'text/plain', messageBody: 'Forbidden' });
     const listener = useTlsToOrigin
       ? alb.addListener('Https', {
@@ -131,11 +152,9 @@ export class PocStack extends Stack {
 
     // ---------- Web hosting ----------
     const distribution = originVerifyValue
-      ? this.createCloudFrontHosting(props, removalPolicy, isProd, alb, originVerifyValue, useTlsToOrigin)
+      ? this.createCloudFrontHosting(props, alb, originVerifyValue, useTlsToOrigin)
       : undefined;
-    const publicUrl = distribution
-      ? `https://${distribution.distributionDomainName}`
-      : `http://${alb.loadBalancerDnsName}`;
+    const publicUrl = distribution ? `https://${distribution.distributionDomainName}` : `http://${alb.loadBalancerDnsName}`;
     if (viaAlb) {
       Annotations.of(this).addWarningV2(
         'poc:alb-hosting',
@@ -143,78 +162,67 @@ export class PocStack extends Stack {
       );
     }
 
-    // ---------- API on ECS Fargate ----------
-    const cluster = new ecs.Cluster(this, 'Cluster', {
-      vpc,
-      containerInsightsV2: ecs.ContainerInsights.ENABLED,
-    });
+    // ---------- Services on ECS Fargate ----------
+    const cluster = new ecs.Cluster(this, 'Cluster', { vpc, containerInsightsV2: ecs.ContainerInsights.ENABLED });
+    const otelMetricsLogGroup = this.logGroup('OtelMetrics', `/${props.projectName}/${props.envName}/otel-metrics`);
+    const common = {
+      NODE_ENV: 'production',
+      APP_PUBLIC_URL: publicUrl,
+      DB_DRIVER: 'dynamodb',
+      AWS_REGION: this.region,
+      AUTH_KMS_KEY_ID: signingKey.keyArn,
+      TRUST_PROXY_HOPS: viaAlb ? '1' : '2', // ALB (+ CloudFront)
+    };
 
-    const taskDefinition = new ecs.FargateTaskDefinition(this, 'ApiTask', {
-      cpu: 512,
-      memoryLimitMiB: 1024,
-      runtimePlatform: {
-        operatingSystemFamily: ecs.OperatingSystemFamily.LINUX,
-        // X86_64 so images build natively on Windows/x86 CI. Switch to ARM64 (Graviton) for ~20% lower cost.
-        cpuArchitecture: ecs.CpuArchitecture.X86_64,
-      },
-    });
-
-    const secrets: Record<string, ecs.Secret> = { JWT_SECRET: ecs.Secret.fromSecretsManager(jwtSecret) };
+    const identitySecrets: Record<string, ecs.Secret> = {};
     if (googleSecret) {
-      secrets.GOOGLE_CLIENT_ID = ecs.Secret.fromSecretsManager(googleSecret, 'clientId');
-      secrets.GOOGLE_CLIENT_SECRET = ecs.Secret.fromSecretsManager(googleSecret, 'clientSecret');
+      identitySecrets.GOOGLE_CLIENT_ID = ecs.Secret.fromSecretsManager(googleSecret, 'clientId');
+      identitySecrets.GOOGLE_CLIENT_SECRET = ecs.Secret.fromSecretsManager(googleSecret, 'clientSecret');
     }
-
-    taskDefinition.addContainer('api', {
-      image: ecs.ContainerImage.fromAsset(REPO_ROOT, {
-        file: 'apps/api/Dockerfile',
-        platform: ecrAssets.Platform.LINUX_AMD64,
-        ignoreMode: IgnoreMode.DOCKER,
-      }),
-      portMappings: [{ containerPort: API_PORT }],
+    const identity = this.service(cluster, otelMetricsLogGroup, props, {
+      id: 'Identity',
+      serviceName: 'identity',
+      dockerfile: 'apps/api/Dockerfile',
+      port: 3000,
+      healthPath: '/api/health',
       environment: {
-        NODE_ENV: 'production',
-        PORT: String(API_PORT),
-        APP_PUBLIC_URL: publicUrl,
-        DB_DRIVER: 'dynamodb',
-        USERS_TABLE_NAME: usersTable.tableName,
-        AWS_REGION: this.region,
-        TRUST_PROXY_HOPS: viaAlb ? '1' : '2', // ALB (+ CloudFront)
+        ...common,
+        PORT: '3000',
+        IDENTITY_TABLE_NAME: identityTable.tableName,
+        BOOTSTRAP_ADMIN_EMAILS: props.bootstrapAdminEmails ?? '',
         ...(viaAlb ? { SERVE_WEB_DIR: WEB_DIR_IN_IMAGE } : {}),
       },
-      secrets,
-      logging: ecs.LogDrivers.awsLogs({
-        streamPrefix: 'api',
-        logGroup: new logs.LogGroup(this, 'ApiLogs', { retention: logs.RetentionDays.ONE_MONTH, removalPolicy }),
-      }),
-      readonlyRootFilesystem: true,
+      secrets: identitySecrets,
     });
-    usersTable.grantReadWriteData(taskDefinition.taskRole);
+    identityTable.grantReadWriteData(identity.taskDefinition.taskRole);
+    signingKey.grant(identity.taskDefinition.taskRole, 'kms:Sign', 'kms:GetPublicKey');
 
-    const service = new ecs.FargateService(this, 'ApiService', {
-      cluster,
-      taskDefinition,
-      desiredCount: isProd ? 2 : 1,
-      minHealthyPercent: 100,
-      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
-      circuitBreaker: { enable: true, rollback: true },
-      enableExecuteCommand: false,
+    const sales = this.service(cluster, otelMetricsLogGroup, props, {
+      id: 'Sales',
+      serviceName: 'sales',
+      dockerfile: 'apps/orders/Dockerfile',
+      port: 3001,
+      healthPath: '/api/sales/health',
+      environment: { ...common, PORT: '3001', ORDERS_TABLE_NAME: ordersTable.tableName, CURRENCY: 'THB', TAX_RATE_BPS: '700' },
     });
+    ordersTable.grantReadWriteData(sales.taskDefinition.taskRole);
+    signingKey.grant(sales.taskDefinition.taskRole, 'kms:GetPublicKey'); // verify only: it can never sign
 
-    listener.addTargets('Api', {
-      // With CloudFront: forward only requests carrying the origin-verify header. ALB-only: forward everything.
-      ...(originVerifyValue
-        ? { priority: 10, conditions: [elbv2.ListenerCondition.httpHeader(ORIGIN_HEADER, [originVerifyValue])] }
-        : {}),
-      port: API_PORT,
-      protocol: elbv2.ApplicationProtocol.HTTP,
-      targets: [service],
-      deregistrationDelay: Duration.seconds(30),
-      healthCheck: { path: '/api/health', healthyHttpCodes: '200', interval: Duration.seconds(30) },
+    // ---------- Routing: /api/sales/* -> sales, everything else -> identity ----------
+    const viaCloudFront = originVerifyValue ? [elbv2.ListenerCondition.httpHeader(ORIGIN_HEADER, [originVerifyValue])] : [];
+    this.route(listener, 'Sales', sales, 3001, '/api/sales/health', {
+      priority: 5,
+      conditions: [...viaCloudFront, elbv2.ListenerCondition.pathPatterns(['/api/sales/*'])],
     });
-
-    const scaling = service.autoScaleTaskCount({ minCapacity: isProd ? 2 : 1, maxCapacity: isProd ? 6 : 2 });
-    scaling.scaleOnCpuUtilization('Cpu', { targetUtilizationPercent: 60 });
+    this.route(
+      listener,
+      'Identity',
+      identity,
+      3000,
+      '/api/health',
+      // CloudFront mode: only requests with the origin header; ALB mode: the listener's default action.
+      originVerifyValue ? { priority: 10, conditions: viaCloudFront } : {},
+    );
 
     // ---------- Outputs ----------
     new CfnOutput(this, 'AppUrl', { value: publicUrl, description: 'Open this URL in the browser' });
@@ -224,7 +232,10 @@ export class PocStack extends Stack {
         ? 'Google only accepts https (or localhost) redirect URIs, so Google login does not work with hosting=alb'
         : 'Add to "Authorized redirect URIs" of the Google OAuth client',
     });
-    new CfnOutput(this, 'UsersTableName', { value: usersTable.tableName });
+    new CfnOutput(this, 'IdentityTableName', { value: identityTable.tableName });
+    new CfnOutput(this, 'OrdersTableName', { value: ordersTable.tableName });
+    new CfnOutput(this, 'EventBusName', { value: bus.eventBusName, description: 'Subscribe to source "happy-path.sales"' });
+    new CfnOutput(this, 'TokenSigningKeyArn', { value: signingKey.keyArn });
     new CfnOutput(this, 'AlbDnsName', {
       value: alb.loadBalancerDnsName,
       description: useTlsToOrigin
@@ -237,24 +248,213 @@ export class PocStack extends Stack {
     this.addNagSuppressions(viaAlb, useTlsToOrigin);
   }
 
+  // ---------------------------------------------------------------------------------------------------------
+
+  private logGroup(id: string, logGroupName?: string): logs.LogGroup {
+    return new logs.LogGroup(this, id, {
+      logGroupName,
+      retention: logs.RetentionDays.ONE_MONTH,
+      removalPolicy: this.removalPolicy,
+    });
+  }
+
+  /** Single-table design: pk/sk + `gsiCount` overloaded GSIs (gsi1pk/gsi1sk, ...), TTL on "ttl", PITR on. */
+  private table(id: string, gsiCount: number, stream?: dynamodb.StreamViewType): dynamodb.TableV2 {
+    const s = (name: string) => ({ name, type: dynamodb.AttributeType.STRING });
+    return new dynamodb.TableV2(this, id, {
+      partitionKey: s('pk'),
+      sortKey: s('sk'),
+      billing: dynamodb.Billing.onDemand(),
+      timeToLiveAttribute: 'ttl',
+      dynamoStream: stream,
+      pointInTimeRecoverySpecification: { pointInTimeRecoveryEnabled: true },
+      deletionProtection: this.isProd,
+      removalPolicy: this.removalPolicy,
+      globalSecondaryIndexes: Array.from({ length: gsiCount }, (_, i) => ({
+        indexName: `gsi${i + 1}`,
+        partitionKey: s(`gsi${i + 1}pk`),
+        sortKey: s(`gsi${i + 1}sk`),
+      })),
+    });
+  }
+
+  /**
+   * Transactional outbox: the sales service writes EVENT items in the same transaction as the order change.
+   * DynamoDB Streams -> EventBridge Pipe (filter: new EVENT items) -> custom event bus (+ 30-day archive for replay).
+   * Records that cannot be delivered after retries go to an SQS dead-letter queue.
+   */
+  private eventPipeline(prefix: string, ordersTable: dynamodb.TableV2): events.EventBus {
+    const bus = new events.EventBus(this, 'EventBus', { eventBusName: prefix });
+    bus.archive('EventArchive', {
+      archiveName: `${prefix}-sales`,
+      eventPattern: { source: [EVENT_SOURCE] },
+      retention: Duration.days(30),
+    });
+
+    const dlq = new sqs.Queue(this, 'OrderEventsDlq', {
+      encryption: sqs.QueueEncryption.SQS_MANAGED,
+      enforceSSL: true,
+      retentionPeriod: Duration.days(14),
+    });
+    const pipeLogs = this.logGroup('OrderEventsPipeLogs');
+    const role = new iam.Role(this, 'OrderEventsPipeRole', {
+      assumedBy: new iam.ServicePrincipal('pipes.amazonaws.com', {
+        conditions: { StringEquals: { 'aws:SourceAccount': this.account } },
+      }),
+    });
+    ordersTable.grantStreamRead(role);
+    bus.grantPutEventsTo(role);
+    dlq.grantSendMessages(role);
+    pipeLogs.grantWrite(role);
+
+    const attr = (name: string, type: 'S' | 'N' = 'S') =>
+      type === 'S' ? `"<$.dynamodb.NewImage.${name}.S>"` : `<$.dynamodb.NewImage.${name}.N>`;
+    const detail = [
+      'eventId', 'occurredAt', 'orderId', 'orderNumber', 'status', 'previousStatus',
+      'customerId', 'ownerId', 'actorId', 'currency',
+    ].map((name) => `"${name}": ${attr(name)}`);
+    detail.push(`"total": ${attr('total', 'N')}`);
+
+    const pipe = new pipes.CfnPipe(this, 'OrderEventsPipe', {
+      name: `${prefix}-order-events`,
+      description: 'Outbox: new EVENT items in the orders table -> EventBridge',
+      roleArn: role.roleArn,
+      source: ordersTable.tableStreamArn!,
+      sourceParameters: {
+        dynamoDbStreamParameters: {
+          startingPosition: 'TRIM_HORIZON',
+          batchSize: 10,
+          maximumRetryAttempts: 10,
+          deadLetterConfig: { arn: dlq.queueArn },
+        },
+        filterCriteria: {
+          filters: [{ pattern: JSON.stringify({ eventName: ['INSERT'], dynamodb: { NewImage: { entity: { S: ['EVENT'] } } } }) }],
+        },
+      },
+      target: bus.eventBusArn,
+      targetParameters: {
+        eventBridgeEventBusParameters: { source: EVENT_SOURCE, detailType: '$.dynamodb.NewImage.type.S' },
+        inputTemplate: `{${detail.join(', ')}}`,
+      },
+      logConfiguration: { level: 'ERROR', cloudwatchLogsLogDestination: { logGroupArn: pipeLogs.logGroupArn } },
+    });
+    pipe.node.addDependency(role);
+    return bus;
+  }
+
+  /** Fargate service: app container + ADOT collector sidecar (OTLP on localhost:4318 -> X-Ray + CloudWatch EMF). */
+  private service(
+    cluster: ecs.Cluster,
+    otelMetricsLogGroup: logs.LogGroup,
+    props: PocStackProps,
+    spec: ServiceSpec,
+  ): ecs.FargateService {
+    const taskDefinition = new ecs.FargateTaskDefinition(this, `${spec.id}Task`, {
+      cpu: 512,
+      memoryLimitMiB: 1024,
+      runtimePlatform: {
+        operatingSystemFamily: ecs.OperatingSystemFamily.LINUX,
+        // X86_64 so images build natively on Windows/x86 CI. Switch to ARM64 (Graviton) for ~20% lower cost.
+        cpuArchitecture: ecs.CpuArchitecture.X86_64,
+      },
+    });
+
+    const app = taskDefinition.addContainer('app', {
+      image: ecs.ContainerImage.fromAsset(REPO_ROOT, {
+        file: spec.dockerfile,
+        platform: ecrAssets.Platform.LINUX_AMD64,
+        ignoreMode: IgnoreMode.DOCKER,
+      }),
+      portMappings: [{ containerPort: spec.port }],
+      environment: {
+        ...spec.environment,
+        OTEL_EXPORTER_OTLP_ENDPOINT: 'http://localhost:4318',
+        OTEL_SERVICE_NAME: spec.serviceName,
+        OTEL_RESOURCE_ATTRIBUTES: `deployment.environment.name=${props.envName},service.namespace=${props.projectName}`,
+        OTEL_TRACES_SAMPLER: 'parentbased_traceidratio',
+        OTEL_TRACES_SAMPLER_ARG: this.isProd ? '0.1' : '1.0',
+      },
+      secrets: spec.secrets,
+      logging: ecs.LogDrivers.awsLogs({ streamPrefix: spec.serviceName, logGroup: this.logGroup(`${spec.id}Logs`) }),
+      readonlyRootFilesystem: true,
+    });
+
+    const collector = taskDefinition.addContainer('otel-collector', {
+      image: ecs.ContainerImage.fromRegistry(ADOT_IMAGE),
+      essential: false, // if the collector stops, the service keeps serving (telemetry is lost, not traffic)
+      memoryReservationMiB: 128,
+      environment: { AOT_CONFIG_CONTENT: collectorConfig(this.region, props.projectName, otelMetricsLogGroup.logGroupName) },
+      logging: ecs.LogDrivers.awsLogs({ streamPrefix: `${spec.serviceName}-otel`, logGroup: this.logGroup(`${spec.id}OtelLogs`) }),
+    });
+    app.addContainerDependencies({ container: collector, condition: ecs.ContainerDependencyCondition.START });
+
+    // What the collector needs: write traces to X-Ray and EMF metrics to its log group.
+    taskDefinition.addToTaskRolePolicy(
+      new iam.PolicyStatement({
+        actions: [
+          'xray:PutTraceSegments',
+          'xray:PutTelemetryRecords',
+          'xray:GetSamplingRules',
+          'xray:GetSamplingTargets',
+          'xray:GetSamplingStatisticSummaries',
+        ],
+        resources: ['*'], // X-Ray has no resource-level permissions for these actions
+      }),
+    );
+    otelMetricsLogGroup.grantWrite(taskDefinition.taskRole);
+    taskDefinition.addToTaskRolePolicy(
+      new iam.PolicyStatement({ actions: ['logs:DescribeLogStreams', 'logs:DescribeLogGroups'], resources: [otelMetricsLogGroup.logGroupArn] }),
+    );
+
+    const service = new ecs.FargateService(this, `${spec.id}Service`, {
+      cluster,
+      taskDefinition,
+      desiredCount: this.isProd ? 2 : 1,
+      minHealthyPercent: 100,
+      vpcSubnets: { subnetType: ec2.SubnetType.PRIVATE_WITH_EGRESS },
+      circuitBreaker: { enable: true, rollback: true },
+      enableExecuteCommand: false,
+    });
+    return service;
+  }
+
+  private route(
+    listener: elbv2.ApplicationListener,
+    id: 'Identity' | 'Sales',
+    service: ecs.FargateService,
+    port: number,
+    healthPath: string,
+    rule: { priority?: number; conditions?: elbv2.ListenerCondition[] },
+  ): void {
+    const targetGroup = listener.addTargets(id, {
+      ...rule,
+      port,
+      protocol: elbv2.ApplicationProtocol.HTTP,
+      targets: [service],
+      deregistrationDelay: Duration.seconds(30),
+      healthCheck: { path: healthPath, healthyHttpCodes: '200', interval: Duration.seconds(30) },
+    });
+    const scaling = service.autoScaleTaskCount({ minCapacity: this.isProd ? 2 : 1, maxCapacity: this.isProd ? 10 : 3 });
+    scaling.scaleOnCpuUtilization('Cpu', { targetUtilizationPercent: 60 });
+    scaling.scaleOnRequestCount('Requests', { requestsPerTarget: 1000, targetGroup });
+  }
+
   /** Private S3 bucket (KMS, OAC) for the SPA behind CloudFront, with /api/* routed to the ALB. */
   private createCloudFrontHosting(
     props: PocStackProps,
-    removalPolicy: RemovalPolicy,
-    isProd: boolean,
     alb: elbv2.IApplicationLoadBalancer,
     originVerifyValue: string,
     useTlsToOrigin: boolean,
   ): cloudfront.Distribution {
-    const webKey = new kms.Key(this, 'WebBucketKey', { enableKeyRotation: true, removalPolicy });
+    const webKey = new kms.Key(this, 'WebBucketKey', { enableKeyRotation: true, removalPolicy: this.removalPolicy });
     const webBucket = new s3.Bucket(this, 'WebBucket', {
       blockPublicAccess: s3.BlockPublicAccess.BLOCK_ALL,
       encryption: s3.BucketEncryption.KMS,
       encryptionKey: webKey,
       enforceSSL: true,
       versioned: true,
-      removalPolicy,
-      autoDeleteObjects: !isProd,
+      removalPolicy: this.removalPolicy,
+      autoDeleteObjects: !this.isProd,
     });
 
     const spaRewrite = new cloudfront.Function(this, 'SpaRewrite', {
@@ -289,11 +489,10 @@ export class PocStack extends Stack {
         viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.REDIRECT_TO_HTTPS,
         cachePolicy: cloudfront.CachePolicy.CACHING_OPTIMIZED,
         responseHeadersPolicy: cloudfront.ResponseHeadersPolicy.SECURITY_HEADERS,
-        functionAssociations: [
-          { function: spaRewrite, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST },
-        ],
+        functionAssociations: [{ function: spaRewrite, eventType: cloudfront.FunctionEventType.VIEWER_REQUEST }],
       },
       additionalBehaviors: {
+        // Both services sit behind the same ALB; the ALB routes /api/sales/* vs the rest.
         '/api/*': {
           origin: apiOrigin,
           viewerProtocolPolicy: cloudfront.ViewerProtocolPolicy.HTTPS_ONLY,
@@ -305,7 +504,6 @@ export class PocStack extends Stack {
       },
     });
 
-    // ---------- Deploy the SPA ----------
     if (existsSync(WEB_DIST)) {
       new s3deploy.BucketDeployment(this, 'DeployWeb', {
         sources: [s3deploy.Source.asset(WEB_DIST)],
@@ -326,10 +524,15 @@ export class PocStack extends Stack {
   /** Documented exceptions for the POC. Revisit each before production (see README "Production hardening"). */
   private addNagSuppressions(viaAlb: boolean, useTlsToOrigin: boolean): void {
     const reasons: Array<{ id: string; reason: string }> = [
-      { id: 'AwsSolutions-IAM5', reason: 'Wildcards come from CDK grant helpers scoped to this stack\'s bucket, table index ARNs and log streams.' },
-      { id: 'AwsSolutions-SMG4', reason: 'POC: JWT and origin-verify secrets are not rotated yet. Rotating JWT secret signs out all users.' },
+      {
+        id: 'AwsSolutions-IAM5',
+        reason:
+          "Wildcards come from CDK grant helpers scoped to this stack's tables, indexes, streams and log streams, " +
+          'and from X-Ray write actions, which do not support resource-level permissions.',
+      },
       { id: 'AwsSolutions-ELB2', reason: 'POC: ALB access logs not enabled yet.' },
       { id: 'AwsSolutions-ECS2', reason: 'Only non-secret config is passed as environment variables; secrets come from Secrets Manager.' },
+      { id: 'AwsSolutions-SQS3', reason: 'This queue IS the dead-letter queue of the order-events pipe.' },
     ];
     if (viaAlb) {
       reasons.push({
@@ -338,6 +541,7 @@ export class PocStack extends Stack {
       });
     } else {
       reasons.push(
+        { id: 'AwsSolutions-SMG4', reason: 'POC: the origin-verify secret is not rotated yet.' },
         { id: 'AwsSolutions-IAM4', reason: 'CDK-managed Lambda helpers (BucketDeployment, auto-delete) use AWSLambdaBasicExecutionRole.' },
         { id: 'AwsSolutions-L1', reason: 'Runtime of CDK-managed custom resource Lambdas is controlled by aws-cdk-lib.' },
         { id: 'AwsSolutions-S1', reason: 'POC: S3 server access logs not enabled yet.' },
@@ -356,4 +560,59 @@ export class PocStack extends Stack {
     }
     for (const ack of reasons) Validations.of(this).acknowledge(ack);
   }
+}
+
+/**
+ * ADOT collector pipeline (passed as AOT_CONFIG_CONTENT):
+ *   OTLP (from the app on localhost) -> batch -> awsxray (traces) + awsemf (metrics -> CloudWatch "HappyPath" namespace).
+ * metric_declarations keep CloudWatch dimensions low-cardinality: service, route, status code, order action.
+ */
+function collectorConfig(region: string, projectName: string, metricsLogGroup: string): string {
+  return `
+extensions:
+  health_check:
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+      http:
+        endpoint: 127.0.0.1:4318
+processors:
+  batch/traces:
+    timeout: 1s
+    send_batch_size: 50
+  batch/metrics:
+    timeout: 60s
+exporters:
+  awsxray:
+    region: ${region}
+  awsemf:
+    region: ${region}
+    namespace: ${toPascal(projectName)}
+    log_group_name: ${metricsLogGroup}
+    resource_to_telemetry_conversion:
+      enabled: true
+    dimension_rollup_option: NoDimensionRollup
+    metric_declarations:
+      - dimensions: [[service.name], [service.name, http.route], [service.name, http.route, http.response.status_code]]
+        metric_name_selectors: ["^http\\\\.server\\\\..*"]
+      - dimensions: [[service.name], [service.name, currency], [service.name, action]]
+        metric_name_selectors: ["^sales\\\\..*"]
+service:
+  extensions: [health_check]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [batch/traces]
+      exporters: [awsxray]
+    metrics:
+      receivers: [otlp]
+      processors: [batch/metrics]
+      exporters: [awsemf]
+`.trimStart();
+}
+
+function toPascal(value: string): string {
+  return value.replace(/(^|[-_\s]+)(\w)/g, (_m, _sep, c: string) => c.toUpperCase());
 }

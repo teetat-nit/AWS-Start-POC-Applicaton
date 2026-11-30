@@ -1,5 +1,6 @@
 packages:
   - apps/*
+  - packages/*
   - infra
 
 # Supply-chain guard (pnpm default): don't install versions published less than a day ago.
@@ -11,3 +12,4 @@ allowBuilds:
   "@nestjs/core": false
   "@parcel/watcher": false
   esbuild: true
+  protobufjs: false
