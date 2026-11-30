@@ -6,7 +6,8 @@
 **/.env.*
 .git
 skills
-# The image contains the API and the built web app. infra only needs package.json so pnpm can validate the lockfile.
+# Images contain the services, the shared platform package and the built web app.
+# infra only needs package.json so pnpm can validate the lockfile.
 infra/*
 !infra/package.json
 **/*.test.tsx

@@ -1,14 +1,16 @@
 import { loadAppConfig } from './app-config';
 
 describe('loadAppConfig', () => {
-  const base = {
-    DB_DRIVER: 'memory',
-    JWT_SECRET: 'x'.repeat(32),
+  const base = { DB_DRIVER: 'memory' };
+  const production = {
+    NODE_ENV: 'production',
+    DB_DRIVER: 'dynamodb',
+    IDENTITY_TABLE_NAME: 'identity',
+    AUTH_KMS_KEY_ID: 'arn:aws:kms:ap-southeast-2:111111111111:key/abc',
   };
 
   it('disables Google login when credentials are not set', () => {
-    const config = loadAppConfig(base);
-    expect(config.google.enabled).toBe(false);
+    expect(loadAppConfig(base).google.enabled).toBe(false);
   });
 
   it('builds the Google callback URL from the public URL', () => {
@@ -31,8 +33,22 @@ describe('loadAppConfig', () => {
     expect(loadAppConfig({ ...base, SERVE_WEB_DIR: '/srv/web' }).webDir).toBe('/srv/web');
   });
 
-  it('fails fast on a short JWT secret and on the memory store in production', () => {
-    expect(() => loadAppConfig({ ...base, JWT_SECRET: 'short' })).toThrow(/JWT_SECRET/);
-    expect(() => loadAppConfig({ ...base, NODE_ENV: 'production' })).toThrow(/DB_DRIVER=memory/);
+  it('uses short-lived access tokens and longer refresh tokens by default', () => {
+    const { auth } = loadAppConfig(base);
+    expect(auth.accessTokenTtlSeconds).toBe(900);
+    expect(auth.refreshTokenTtlSeconds).toBe(7 * 24 * 3600);
+    expect(() => loadAppConfig({ ...base, ACCESS_TOKEN_TTL_SECONDS: '86400' })).toThrow(/ACCESS_TOKEN_TTL_SECONDS/);
+  });
+
+  it('normalises bootstrap admin emails', () => {
+    expect(loadAppConfig({ ...base, BOOTSTRAP_ADMIN_EMAILS: ' Alice@Example.com, ,bob@example.com' }).auth
+      .bootstrapAdminEmails).toEqual(['alice@example.com', 'bob@example.com']);
+  });
+
+  it('fails fast in production without KMS signing, without a table, or with the memory store', () => {
+    expect(() => loadAppConfig(production)).not.toThrow();
+    expect(() => loadAppConfig({ ...production, AUTH_KMS_KEY_ID: '' })).toThrow(/AUTH_KMS_KEY_ID/);
+    expect(() => loadAppConfig({ ...production, IDENTITY_TABLE_NAME: '' })).toThrow(/IDENTITY_TABLE_NAME/);
+    expect(() => loadAppConfig({ ...production, DB_DRIVER: 'memory' })).toThrow(/DB_DRIVER=memory/);
   });
 });

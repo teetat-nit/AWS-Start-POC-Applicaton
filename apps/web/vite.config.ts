@@ -7,8 +7,10 @@ export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
     port: 5173,
-    // Same-origin API in dev, exactly like CloudFront routes /api/* to the ALB in AWS.
+    // Same-origin APIs in dev, exactly like CloudFront -> ALB path routing in AWS.
+    // More specific prefixes first.
     proxy: {
+      '/api/sales': { target: 'http://localhost:3001', changeOrigin: false },
       '/api': { target: 'http://localhost:3000', changeOrigin: false },
     },
   },

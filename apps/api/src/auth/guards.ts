@@ -8,11 +8,7 @@ import {
 import { AuthGuard } from '@nestjs/passport';
 import type { Request } from 'express';
 import { APP_CONFIG, type AppConfig } from '../config/app-config';
-import type { PublicUser } from '../users/user.entity';
-
-/** Requires a valid access token (cookie or Bearer). Puts the PublicUser on req.user. */
-@Injectable()
-export class JwtAuthGuard extends AuthGuard('jwt') {}
+import type { User } from '../users/user.entity';
 
 /**
  * Starts / completes the Google OAuth2 flow. Returns 404 when Google login is not configured.
@@ -30,13 +26,14 @@ export class GoogleAuthGuard extends AuthGuard('google') {
     return super.canActivate(context);
   }
 
-  override handleRequest<TUser = PublicUser>(err: unknown, user: TUser | false): TUser {
+  override handleRequest<TUser = User>(err: unknown, user: TUser | false): TUser {
     if (err || !user) return undefined as TUser;
     return user;
   }
 }
 
-export const CurrentUser = createParamDecorator(
-  (_data: unknown, ctx: ExecutionContext): PublicUser | undefined =>
-    ctx.switchToHttp().getRequest<Request & { user?: PublicUser }>().user,
+/** The user passport put on the request after the Google callback (undefined on failure). */
+export const GoogleUser = createParamDecorator(
+  (_data: unknown, ctx: ExecutionContext): User | undefined =>
+    ctx.switchToHttp().getRequest<Request & { user?: User }>().user,
 );

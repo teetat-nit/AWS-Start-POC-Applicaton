@@ -1,8 +1,19 @@
 {
   "app": "npx ts-node --prefer-ts-exts bin/app.ts",
   "watch": {
-    "include": ["**"],
-    "exclude": ["README.md", "cdk*.json", "**/*.d.ts", "**/*.js", "tsconfig.json", "package*.json", "node_modules", "test"]
+    "include": [
+      "**"
+    ],
+    "exclude": [
+      "README.md",
+      "cdk*.json",
+      "**/*.d.ts",
+      "**/*.js",
+      "tsconfig.json",
+      "package*.json",
+      "node_modules",
+      "test"
+    ]
   },
   "context": {
     "projectName": "happy-path",
@@ -11,6 +22,7 @@
     "githubSubjectPrefix": "repo:teetat-nit@99110160/AWS-Start-POC-Applicaton@1472934589",
     "githubEnvironments": "dev",
     "githubOidcProviderArn": "",
+    "bootstrapAdminEmails": "",
     "tags": {
       "Owner": "wgcl-digital",
       "CostCenter": "CHANGE-ME"
@@ -22,6 +34,8 @@
     "@aws-cdk/aws-s3:createDefaultLoggingPolicy": true,
     "@aws-cdk/aws-s3:serverAccessLogsUseBucketPolicy": true,
     "@aws-cdk/aws-iam:minimizePolicies": true,
-    "@aws-cdk/core:target-partitions": ["aws"]
+    "@aws-cdk/core:target-partitions": [
+      "aws"
+    ]
   }
 }

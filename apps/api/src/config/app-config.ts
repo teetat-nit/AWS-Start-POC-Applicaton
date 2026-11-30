@@ -6,7 +6,7 @@ export interface AppConfig {
   nodeEnv: string;
   isProduction: boolean;
   port: number;
-  /** Origin the browser uses (Vite dev server locally, CloudFront URL in AWS). No trailing slash. */
+  /** Origin the browser uses (Vite dev server locally, CloudFront/ALB URL in AWS). No trailing slash. */
   publicUrl: string;
   /** True when publicUrl is https: cookies get the Secure flag and helmet upgrades insecure requests. */
   httpsOnly: boolean;
@@ -16,13 +16,18 @@ export interface AppConfig {
   db: {
     driver: DbDriver;
     region: string;
-    usersTableName: string;
+    /** Single DynamoDB table holding users, roles, groups, sessions and the audit log. */
+    tableName: string;
     /** Only set for DynamoDB Local. */
     endpoint?: string;
   };
-  jwt: {
-    secret: string;
-    expiresInSeconds: number;
+  auth: {
+    /** KMS asymmetric key (ECC_NIST_P256, SIGN_VERIFY) that signs access tokens. Required in production. */
+    kmsKeyId?: string;
+    accessTokenTtlSeconds: number;
+    refreshTokenTtlSeconds: number;
+    /** Users signing in with these emails get the "admin" role automatically (first-time setup). */
+    bootstrapAdminEmails: string[];
   };
   google: {
     enabled: boolean;
@@ -43,7 +48,8 @@ export function loadAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     errors.push('APP_PUBLIC_URL must be an origin like https://app.example.com');
   }
 
-  const driver = (env.DB_DRIVER ?? 'dynamodb') as DbDriver;
+  // Local dev works without Docker; AWS always sets DB_DRIVER=dynamodb.
+  const driver = (env.DB_DRIVER ?? (isProduction ? 'dynamodb' : 'memory')) as DbDriver;
   if (driver !== 'memory' && driver !== 'dynamodb') {
     errors.push('DB_DRIVER must be "memory" or "dynamodb"');
   }
@@ -51,14 +57,23 @@ export function loadAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     errors.push('DB_DRIVER=memory is not allowed in production');
   }
 
-  const usersTableName = env.USERS_TABLE_NAME ?? '';
-  if (driver === 'dynamodb' && !usersTableName) {
-    errors.push('USERS_TABLE_NAME is required when DB_DRIVER=dynamodb');
+  const tableName = env.IDENTITY_TABLE_NAME ?? '';
+  if (driver === 'dynamodb' && !tableName) {
+    errors.push('IDENTITY_TABLE_NAME is required when DB_DRIVER=dynamodb');
   }
 
-  const jwtSecret = env.JWT_SECRET ?? '';
-  if (jwtSecret.length < 32) {
-    errors.push('JWT_SECRET must be at least 32 characters');
+  const kmsKeyId = env.AUTH_KMS_KEY_ID?.trim() || undefined;
+  if (isProduction && !kmsKeyId) {
+    errors.push('AUTH_KMS_KEY_ID is required in production (tokens must be signed by KMS)');
+  }
+
+  const accessTokenTtlSeconds = toInt(env.ACCESS_TOKEN_TTL_SECONDS, 900);
+  const refreshTokenTtlSeconds = toInt(env.REFRESH_TOKEN_TTL_SECONDS, 7 * 24 * 3600);
+  if (accessTokenTtlSeconds < 60 || accessTokenTtlSeconds > 3600) {
+    errors.push('ACCESS_TOKEN_TTL_SECONDS must be between 60 and 3600');
+  }
+  if (refreshTokenTtlSeconds <= accessTokenTtlSeconds) {
+    errors.push('REFRESH_TOKEN_TTL_SECONDS must be longer than ACCESS_TOKEN_TTL_SECONDS');
   }
 
   const clientId = env.GOOGLE_CLIENT_ID?.trim() ?? '';
@@ -82,12 +97,17 @@ export function loadAppConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     db: {
       driver,
       region: env.AWS_REGION ?? 'ap-southeast-2',
-      usersTableName,
+      tableName,
       endpoint: env.DYNAMODB_ENDPOINT || undefined,
     },
-    jwt: {
-      secret: jwtSecret,
-      expiresInSeconds: toInt(env.JWT_EXPIRES_IN_SECONDS, 3600),
+    auth: {
+      kmsKeyId,
+      accessTokenTtlSeconds,
+      refreshTokenTtlSeconds,
+      bootstrapAdminEmails: (env.BOOTSTRAP_ADMIN_EMAILS ?? '')
+        .split(',')
+        .map((e) => e.trim().toLowerCase())
+        .filter(Boolean),
     },
     google: {
       enabled: Boolean(clientId && clientSecret),
