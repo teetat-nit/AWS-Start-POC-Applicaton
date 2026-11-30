@@ -22,7 +22,7 @@
     "githubSubjectPrefix": "repo:teetat-nit@99110160/AWS-Start-POC-Applicaton@1472934589",
     "githubEnvironments": "dev",
     "githubOidcProviderArn": "",
-    "bootstrapAdminEmails": "",
+    "bootstrapAdminEmails": "teetat.nit@gmail.com",
     "tags": {
       "Owner": "wgcl-digital",
       "CostCenter": "CHANGE-ME"
