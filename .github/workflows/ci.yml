@@ -33,6 +33,14 @@ jobs:
       - run: pnpm build
       - name: cdk synth (cdk-nag gate)
         run: pnpm --filter infra synth -q
+      # The images install production dependencies only, which unit tests never exercise.
+      # Build them and load every module inside, so a missing runtime dependency fails here, not in ECS.
+      - name: Build container images and check they load
+        run: |
+          docker build -f apps/api/Dockerfile -t happy-path-identity:ci .
+          docker build -f apps/orders/Dockerfile -t happy-path-sales:ci .
+          docker run --rm happy-path-identity:ci node -e "require('./dist/app.module'); console.log('identity image ok')"
+          docker run --rm happy-path-sales:ci node -e "require('./dist/app.module'); console.log('sales image ok')"
 
   deploy-dev:
     # Needs repository variable AWS_DEPLOY_ROLE_ARN = output "DeployRoleArn" of stack happy-path-github-oidc

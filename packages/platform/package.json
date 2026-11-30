@@ -45,6 +45,8 @@
     "@aws-sdk/client-dynamodb": "^3.1177.0",
     "@aws-sdk/client-kms": "^3.1179.0",
     "@aws-sdk/lib-dynamodb": "^3.1177.0",
+    "@nestjs/common": "^12.6.0",
+    "@nestjs/core": "^12.6.0",
     "@opentelemetry/api": "^1.10.0",
     "@opentelemetry/auto-instrumentations-node": "^0.83.1",
     "@opentelemetry/core": "^3.1.1",
@@ -57,29 +59,21 @@
     "@opentelemetry/sdk-metrics": "^3.1.1",
     "@opentelemetry/sdk-node": "^0.301.2",
     "@opentelemetry/semantic-conventions": "^1.45.0",
-    "jose": "^6.2.18"
+    "class-transformer": "^0.5.1",
+    "class-validator": "^0.15.1",
+    "jose": "^6.2.18",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@nestjs/common": "^12.6.3",
-    "@nestjs/core": "^12.6.3",
     "@types/express": "^5.0.6",
     "@types/jest": "^30.0.0",
     "@types/node": "^26.6.7",
-    "class-transformer": "^0.5.1",
-    "class-validator": "^0.15.1",
     "eslint": "^10.15.0",
     "jest": "^30.5.2",
-    "reflect-metadata": "^0.2.2",
-    "rxjs": "^7.8.2",
     "ts-jest": "^29.4.15",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.74.0"
-  },
-  "peerDependencies": {
-    "@nestjs/common": "^12.6.0",
-    "@nestjs/core": "^12.6.0",
-    "class-transformer": "^0.5.1",
-    "class-validator": "^0.15.1"
   }
 }
